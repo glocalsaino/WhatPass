@@ -1,0 +1,69 @@
+package com.glocalsaino.miwallet.unittest
+
+import com.glocalsaino.miwallet.passkit.PassSourceEditor
+import org.assertj.core.api.Assertions.assertThat
+import org.junit.Test
+import java.math.BigDecimal
+
+class ThePassSourceEditor {
+
+    private val page = "https://www.passsource.com/pass/editor.php?hashedSerialNumber=abc%2C&templateId=1&psEditCode=x"
+
+    // Same structure as the PassSource editor page
+    private val html = """
+        <h2>TEST<sub>abc,</sub></h2>
+        <form method="post" action="https://www.passsource.com/pass/editor.php?hashedSerialNumber=abc%2C&amp;templateId=1&amp;psEditCode=x" enctype="multipart/form-data"><label>PUNTOS</label> <input type="text" name="psForm_0_structure_headerFields_PUNTOS_value" value="2.5" id="structure_headerFields_PUNTOS_value" /><label>NOMBRE</label> <input type="text" name="psForm_0_structure_primaryFields_NAME_value" value="Ana &amp; Co" /><div class="clear"></div><input type="submit" name="psForm_0_submit" value="Update"  /><input type="hidden" name="psForm" value="0" /></form>
+    """.trimIndent()
+
+    private val errorHtml = "<p><code>You do not have access to this pass.</code></p>"
+
+    @Test
+    fun parsesEditorForm() {
+        val form = PassSourceEditor.parse(html, page)!!
+        assertThat(form.actionUrl).isEqualTo(
+            "https://www.passsource.com/pass/editor.php?hashedSerialNumber=abc%2C&templateId=1&psEditCode=x"
+        )
+        assertThat(form.fields.map { it.label }).containsExactly("PUNTOS", "NOMBRE")
+        assertThat(form.fields[1].value).isEqualTo("Ana & Co")
+        assertThat(form.numericFields.map { it.path }).containsExactly("structure_headerFields_PUNTOS_value")
+        assertThat(form.params).contains(
+            "psForm_0_submit" to "Update",
+            "psForm" to "0",
+            "psForm_0_structure_primaryFields_NAME_value" to "Ana & Co"
+        )
+    }
+
+    @Test
+    fun noFormOnErrorPage() {
+        assertThat(PassSourceEditor.parse(errorHtml, page)).isNull()
+        assertThat(PassSourceEditor.errorMessage(errorHtml)).isEqualTo("You do not have access to this pass.")
+    }
+
+    @Test
+    fun parsesNumbers() {
+        assertThat(PassSourceEditor.parseNumber("2,5")).isEqualByComparingTo("2.5")
+        assertThat(PassSourceEditor.parseNumber("+3")).isEqualByComparingTo("3")
+        assertThat(PassSourceEditor.parseNumber("-0.75")).isEqualByComparingTo("-0.75")
+        assertThat(PassSourceEditor.parseNumber("")).isNull()
+        assertThat(PassSourceEditor.parseNumber("abc")).isNull()
+        assertThat(PassSourceEditor.parseNumber("1.2.3")).isNull()
+    }
+
+    @Test
+    fun formatsNumbers() {
+        assertThat(PassSourceEditor.formatNumber(BigDecimal("2.50"))).isEqualTo("2.5")
+        assertThat(PassSourceEditor.formatNumber(BigDecimal("2.5").add(BigDecimal("2.5")))).isEqualTo("5")
+        assertThat(PassSourceEditor.formatNumber(BigDecimal("100"))).isEqualTo("100")
+        assertThat(PassSourceEditor.formatNumber(BigDecimal("0.1").add(BigDecimal("0.2")))).isEqualTo("0.3")
+    }
+
+    @Test
+    fun buildsEditorUrl() {
+        val url = PassSourceEditor.editorUrl(
+            "https://www.passsource.com/pass/scan.php?hashedSerialNumber=abc,&", "abc,", "1", "x"
+        )
+        assertThat(url).isEqualTo(
+            "https://www.passsource.com/pass/editor.php?hashedSerialNumber=abc%2C&templateId=1&psEditCode=x"
+        )
+    }
+}

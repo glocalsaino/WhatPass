@@ -31,6 +31,7 @@ import com.google.zxing.NotFoundException
 import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.HybridBinarizer
 import com.glocalsaino.miwallet.R
+import com.glocalsaino.miwallet.passkit.PassSourceEditor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -310,18 +311,26 @@ class PassReaderActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 actionBuilder.appendQueryParameter("psEditCode", sessionEditCode.orEmpty())
 
                 val actionUrl = actionBuilder.build().toString()
-                Log.d(TAG, "Step 2: $actionUrl")
 
-                // Step 3: submit and show result
-                val r2 = httpClient.newCall(Request.Builder().url(actionUrl).build()).execute()
-                val html2 = r2.body?.string() ?: ""
-                // If the response still contains a psEditCode form, the code was wrong/missing
-                val codeRejected = html2.contains("psEditCode", ignoreCase = true)
-                val success = r2.isSuccessful && !codeRejected
-                val msg = stripHtml(html2).ifEmpty {
-                    if (success) getString(R.string.pass_reader_ok) else getString(R.string.pass_reader_error)
+                // With an edit code, try the PassSource pass editor first: if the template shows
+                // a numeric field (e.g. points) in the editor, let the operator choose how much
+                // to add or subtract instead of running the template's fixed scan action.
+                val code = sessionEditCode
+                if (!code.isNullOrEmpty() && !hashedSerial.isNullOrEmpty()) {
+                    val editorUrl = PassSourceEditor.editorUrl(rawUrl, hashedSerial, templateId, code)
+                    val form = try {
+                        PassSourceEditor.load(httpClient, editorUrl)
+                    } catch (e: PassSourceEditor.EditorException) {
+                        Log.d(TAG, "Pass editor not available: ${e.message}")
+                        null
+                    }
+                    if (form != null && form.numericFields.isNotEmpty()) {
+                        withContext(Dispatchers.Main) { showPointsDialog(form, editorUrl, actionUrl) }
+                        return@launch
+                    }
                 }
-                withContext(Dispatchers.Main) { showResult(msg, success) }
+
+                submitScan(actionUrl)
 
             } catch (e: SocketTimeoutException) {
                 // Connection was established but the server was too slow to respond.
@@ -339,6 +348,197 @@ class PassReaderActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 }
             }
         }
+    }
+
+    /** Step 3 of the template scan: submit the edit code; the server runs the template's scan actions. */
+    private suspend fun submitScan(actionUrl: String) {
+        Log.d(TAG, "Step 2: $actionUrl")
+        val r2 = httpClient.newCall(Request.Builder().url(actionUrl).build()).execute()
+        val html2 = r2.body?.string() ?: ""
+        // If the response still contains a psEditCode form, the code was wrong/missing
+        val codeRejected = html2.contains("psEditCode", ignoreCase = true)
+        val success = r2.isSuccessful && !codeRejected
+        val msg = stripHtml(html2).ifEmpty {
+            if (success) getString(R.string.pass_reader_ok) else getString(R.string.pass_reader_error)
+        }
+        withContext(Dispatchers.Main) { showResult(msg, success) }
+    }
+
+    private fun runTemplateScan(actionUrl: String) {
+        loadingOverlay.visibility = View.VISIBLE
+        lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                submitScan(actionUrl)
+            } catch (e: Exception) {
+                Log.e(TAG, "Scan request failed", e)
+                withContext(Dispatchers.Main) { showResult(getString(R.string.pass_reader_network_error), false) }
+            }
+        }
+    }
+
+    // ── Custom amount (PassSource pass editor) ──────────────────────────────
+
+    private fun showPointsDialog(form: PassSourceEditor.EditorForm, editorUrl: String, scanActionUrl: String) {
+        loadingOverlay.visibility = View.GONE
+        val fields = form.numericFields
+        val pad = (16 * resources.displayMetrics.density).toInt()
+
+        val layout = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            setPadding(pad * 3 / 2, pad, pad * 3 / 2, 0)
+        }
+
+        val fieldSpinner = android.widget.Spinner(this).apply {
+            adapter = android.widget.ArrayAdapter(
+                this@PassReaderActivity,
+                android.R.layout.simple_spinner_dropdown_item,
+                fields.map { it.label }
+            )
+        }
+        if (fields.size > 1) layout.addView(fieldSpinner)
+
+        val currentView = TextView(this).apply {
+            textSize = 16f
+            setPadding(0, pad / 2, 0, 0)
+        }
+        layout.addView(currentView)
+
+        val signGroup = android.widget.RadioGroup(this).apply {
+            orientation = android.widget.RadioGroup.HORIZONTAL
+            setPadding(0, pad / 2, 0, 0)
+        }
+        val addButton = android.widget.RadioButton(this).apply {
+            id = View.generateViewId()
+            text = getString(R.string.pass_reader_points_add)
+            textSize = 18f
+        }
+        val subtractButton = android.widget.RadioButton(this).apply {
+            id = View.generateViewId()
+            text = getString(R.string.pass_reader_points_subtract)
+            textSize = 18f
+            setPadding(paddingLeft, paddingTop, paddingRight + pad, paddingBottom)
+        }
+        signGroup.addView(addButton)
+        signGroup.addView(subtractButton)
+        signGroup.check(addButton.id)
+        layout.addView(signGroup)
+
+        val amountInput = android.widget.EditText(this).apply {
+            hint = getString(R.string.pass_reader_points_amount_hint)
+            textSize = 24f
+            // Accept both "," and "." as decimal separator, with a numeric keyboard
+            keyListener = android.text.method.DigitsKeyListener.getInstance("0123456789.,")
+            setRawInputType(android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL)
+        }
+        layout.addView(amountInput)
+
+        val previewView = TextView(this).apply {
+            textSize = 18f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(0, pad / 2, 0, 0)
+        }
+        layout.addView(previewView)
+
+        fun selectedField() = fields[fieldSpinner.selectedItemPosition.coerceIn(0, fields.lastIndex)]
+        fun delta(): java.math.BigDecimal? {
+            val amount = PassSourceEditor.parseNumber(amountInput.text.toString()) ?: return null
+            if (amount.signum() == 0) return null
+            return if (signGroup.checkedRadioButtonId == subtractButton.id) amount.abs().negate() else amount.abs()
+        }
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(selectedField().label)
+            .setView(layout)
+            .setPositiveButton(R.string.pass_reader_points_apply, null)
+            .setNeutralButton(R.string.pass_reader_points_template_scan) { _, _ -> runTemplateScan(scanActionUrl) }
+            .setNegativeButton(android.R.string.cancel) { _, _ -> resumeScanning() }
+            .setOnCancelListener { resumeScanning() }
+            .create()
+
+        fun refresh() {
+            val field = selectedField()
+            val current = field.number ?: java.math.BigDecimal.ZERO
+            dialog.setTitle(field.label)
+            currentView.text = getString(R.string.pass_reader_points_current, field.value.trim())
+            val d = delta()
+            previewView.text = if (d != null)
+                getString(R.string.pass_reader_points_new, PassSourceEditor.formatNumber(current + d))
+            else ""
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.isEnabled = d != null
+        }
+
+        amountInput.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: android.text.Editable?) = refresh()
+        })
+        signGroup.setOnCheckedChangeListener { _, _ -> refresh() }
+        fieldSpinner.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(p: android.widget.AdapterView<*>?, v: View?, pos: Int, id: Long) = refresh()
+            override fun onNothingSelected(p: android.widget.AdapterView<*>?) {}
+        }
+
+        dialog.setOnShowListener {
+            refresh()
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val d = delta() ?: return@setOnClickListener
+                dialog.dismiss()
+                applyAmount(editorUrl, selectedField(), d)
+            }
+            amountInput.requestFocus()
+            dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE)
+        }
+        dialog.show()
+    }
+
+    private fun applyAmount(editorUrl: String, field: PassSourceEditor.Field, delta: java.math.BigDecimal) {
+        loadingOverlay.visibility = View.VISIBLE
+        lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                // Reload right before writing so a change made meanwhile is not overwritten
+                val fresh = PassSourceEditor.load(httpClient, editorUrl)
+                val freshField = fresh.fields.firstOrNull { it.name == field.name }
+                    ?: throw PassSourceEditor.EditorException(getString(R.string.pass_reader_error))
+                val current = freshField.number ?: java.math.BigDecimal.ZERO
+                val target = PassSourceEditor.formatNumber(current + delta)
+
+                val saved = PassSourceEditor.save(httpClient, fresh, freshField, target, editorUrl)
+                val stored = saved.fields.firstOrNull { it.name == field.name }?.value
+                val ok = stored != null &&
+                        PassSourceEditor.parseNumber(stored)?.compareTo(current + delta) == 0
+
+                withContext(Dispatchers.Main) {
+                    if (ok) {
+                        val sign = if (delta.signum() > 0) "+" else ""
+                        showResult(
+                            getString(
+                                R.string.pass_reader_points_result,
+                                field.label,
+                                PassSourceEditor.formatNumber(current),
+                                stored!!.trim(),
+                                sign + PassSourceEditor.formatNumber(delta)
+                            ),
+                            true
+                        )
+                    } else {
+                        showResult(getString(R.string.pass_reader_points_not_saved), false)
+                    }
+                }
+            } catch (e: PassSourceEditor.EditorException) {
+                Log.w(TAG, "Pass editor error", e)
+                withContext(Dispatchers.Main) { showResult(e.message ?: getString(R.string.pass_reader_error), false) }
+            } catch (e: Exception) {
+                Log.e(TAG, "Pass editor request failed", e)
+                withContext(Dispatchers.Main) { showResult(getString(R.string.pass_reader_network_error), false) }
+            }
+        }
+    }
+
+    private fun resumeScanning() {
+        loadingOverlay.visibility = View.GONE
+        if (camera == null) return
+        scanning = true
+        scheduleNextFrame()
     }
 
     private fun extractInputValue(html: String, name: String): String? {

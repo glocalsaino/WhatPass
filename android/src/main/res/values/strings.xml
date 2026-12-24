@@ -278,6 +278,15 @@ WhatPass was born after detecting a real need within the Android ecosystem.
     <string name="pass_reader_network_error">Network error — check your connection</string>
     <string name="pass_reader_is_download_url">This QR code downloads a pass. Use \"Add pass by scanning a QR\" instead.</string>
     <string name="pass_reader_processing">Processing…</string>
+    <string name="pass_reader_points_current">Current value: %1$s</string>
+    <string name="pass_reader_points_add">Add</string>
+    <string name="pass_reader_points_subtract">Subtract</string>
+    <string name="pass_reader_points_amount_hint">Amount</string>
+    <string name="pass_reader_points_new">New value: %1$s</string>
+    <string name="pass_reader_points_apply">Apply</string>
+    <string name="pass_reader_points_template_scan">Template action</string>
+    <string name="pass_reader_points_result">%1$s: %2$s → %3$s (%4$s)</string>
+    <string name="pass_reader_points_not_saved">The server did not save the new value</string>
     <string name="back">Back</string>
     <string name="nav_beacon">Bluetooth Beacon</string>
     <string name="beacon_title">Bluetooth Beacon</string>
