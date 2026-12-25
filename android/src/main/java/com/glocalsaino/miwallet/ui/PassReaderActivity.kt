@@ -396,6 +396,22 @@ class PassReaderActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
         if (fields.size > 1) layout.addView(fieldSpinner)
 
+        // Customer name kept on the card (CLIENTE field): filled in once, shown on every scan
+        val customerField = PassSourceEditor.customerField(form)
+        val customerInput = customerField?.let { f ->
+            layout.addView(TextView(this).apply {
+                text = f.label
+                textSize = 14f
+            })
+            android.widget.EditText(this).apply {
+                setText(f.value.trim())
+                hint = getString(R.string.pass_reader_points_customer_hint)
+                textSize = 18f
+                inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_CAP_WORDS
+                setSingleLine()
+            }.also { layout.addView(it) }
+        }
+
         val currentView = TextView(this).apply {
             textSize = 16f
             setPadding(0, pad / 2, 0, 0)
@@ -496,9 +512,13 @@ class PassReaderActivity : AppCompatActivity(), SurfaceHolder.Callback {
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                 val d = delta() ?: return@setOnClickListener
                 dialog.dismiss()
-                applyAmount(session, selectedField(), d, multipleFields = fields.size > 1)
+                applyAmount(
+                    session, selectedField(), d, multipleFields = fields.size > 1,
+                    customerName = customerInput?.text?.toString()?.trim()
+                )
             }
-            amountInput.requestFocus()
+            if (customerInput != null && customerInput.text.isBlank()) customerInput.requestFocus()
+            else amountInput.requestFocus()
             dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE)
         }
         dialog.show()
@@ -508,7 +528,8 @@ class PassReaderActivity : AppCompatActivity(), SurfaceHolder.Callback {
         session: EditorSession,
         field: PassSourceEditor.Field,
         delta: java.math.BigDecimal,
-        multipleFields: Boolean
+        multipleFields: Boolean,
+        customerName: String?
     ) {
         loadingOverlay.visibility = View.VISIBLE
         lifecycleScope.launch(Dispatchers.IO) {
@@ -537,6 +558,11 @@ class PassReaderActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         historyTime(), if (multipleFields) freshField.label else null, delta, target
                     )
                     changes[history.name] = PassSourceEditor.prependHistory(history.value, line)
+                }
+                // The field cannot be left empty on PassSource: a blank name keeps what is there
+                PassSourceEditor.customerField(fresh)?.let { customer ->
+                    if (!customerName.isNullOrBlank() && customerName != customer.value.trim())
+                        changes[customer.name] = customerName
                 }
 
                 val saved = PassSourceEditor.save(httpClient, fresh, changes, session.editorUrl)

@@ -269,6 +269,7 @@ WhatPass nació al detectar una necesidad real dentro del ecosistema Android.
   <string name="pass_reader_points_apply">Aplicar</string>
   <string name="pass_reader_points_insufficient">Saldo insuficiente: el saldo actual es %1$s</string>
   <string name="pass_reader_points_no_balance">Sin saldo: solo se pueden sumar puntos</string>
+  <string name="pass_reader_points_customer_hint">Nombre del cliente</string>
   <string name="pass_reader_points_result">%1$s: %2$s → %3$s (%4$s)</string>
   <string name="pass_reader_points_not_saved">El servidor no ha guardado el nuevo valor</string>
   <string name="back">Atrás</string>

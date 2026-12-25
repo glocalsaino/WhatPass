@@ -104,4 +104,15 @@ class ThePassSourceEditor {
         val history = PassSourceEditor.historyField(PassSourceEditor.parse(area, page)!!)!!
         assertThat(history.value).isEqualTo("t  +0.5 → 6.1\nCafé € &rarr; &unknown;")
     }
+
+    @Test
+    fun customerFieldIsNotOfferedAsPoints() {
+        val withCustomer = html.replace(
+            "<div class=\"clear\">",
+            "<label>CLIENTE</label> <input type=\"text\" name=\"psForm_0_structure_backFields_CLIENTE_value\" value=\"125\" /><div class=\"clear\">"
+        )
+        val form = PassSourceEditor.parse(withCustomer, page)!!
+        assertThat(PassSourceEditor.customerField(form)?.value).isEqualTo("125")
+        assertThat(form.numericFields.map { it.label }).containsExactly("PUNTOS")
+    }
 }

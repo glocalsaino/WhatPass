@@ -34,9 +34,12 @@ object PassSourceEditor {
         /** Text fields the operator can see, with their labels. */
         val fields: List<Field>
     ) {
-        /** Fields holding a number (points), excluding the movement history field. */
+        /** Fields holding a number (points), excluding the movement history and customer fields. */
         val numericFields: List<Field>
-            get() = fields.filter { it.number != null && it.name != historyField(this)?.name }
+            get() {
+                val special = setOfNotNull(historyField(this)?.name, customerField(this)?.name)
+                return fields.filter { it.number != null && it.name !in special }
+            }
     }
 
     class EditorException(message: String) : Exception(message)
@@ -86,6 +89,12 @@ object PassSourceEditor {
 
     fun historyField(form: EditorForm): Field? =
         form.fields.firstOrNull { fieldKey(it).uppercase() in HISTORY_KEYS }
+
+    /** Field keys of the customer name the operator can fill in (identifies the card in the history). */
+    private val CUSTOMER_KEYS = setOf("CLIENTE", "CUSTOMER")
+
+    fun customerField(form: EditorForm): Field? =
+        form.fields.firstOrNull { fieldKey(it).uppercase() in CUSTOMER_KEYS }
 
     /** Puts [line] first and keeps at most [HISTORY_MAX_LINES] lines. */
     fun prependHistory(current: String, line: String): String =

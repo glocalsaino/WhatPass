@@ -34,14 +34,37 @@ function codeHash(templateId, code) {
   return crypto.createHash("sha256").update(`${templateId}:${code}`).digest("hex");
 }
 
+// Named entities the PassSource editor uses (PHP htmlentities: the HTML 4 set, minus Greek)
+const LATIN1_NAMES = ("nbsp iexcl cent pound curren yen brvbar sect uml copy ordf laquo not shy reg macr " +
+  "deg plusmn sup2 sup3 acute micro para middot cedil sup1 ordm raquo frac14 frac12 frac34 iquest " +
+  "Agrave Aacute Acirc Atilde Auml Aring AElig Ccedil Egrave Eacute Ecirc Euml Igrave Iacute Icirc Iuml " +
+  "ETH Ntilde Ograve Oacute Ocirc Otilde Ouml times Oslash Ugrave Uacute Ucirc Uuml Yacute THORN szlig " +
+  "agrave aacute acirc atilde auml aring aelig ccedil egrave eacute ecirc euml igrave iacute icirc iuml " +
+  "eth ntilde ograve oacute ocirc otilde ouml divide oslash ugrave uacute ucirc uuml yacute thorn yuml").split(" ");
+
+const NAMED_ENTITIES = Object.assign(
+  Object.fromEntries(LATIN1_NAMES.map((name, i) => [name, 160 + i])),
+  {
+    amp: 38, lt: 60, gt: 62, quot: 34, apos: 39,
+    OElig: 338, oelig: 339, Scaron: 352, scaron: 353, Yuml: 376, fnof: 402, circ: 710, tilde: 732,
+    ensp: 8194, emsp: 8195, thinsp: 8201, zwnj: 8204, zwj: 8205, lrm: 8206, rlm: 8207,
+    ndash: 8211, mdash: 8212, lsquo: 8216, rsquo: 8217, sbquo: 8218, ldquo: 8220, rdquo: 8221,
+    bdquo: 8222, dagger: 8224, Dagger: 8225, bull: 8226, hellip: 8230, permil: 8240, prime: 8242,
+    Prime: 8243, lsaquo: 8249, rsaquo: 8250, oline: 8254, frasl: 8260, euro: 8364, trade: 8482,
+    larr: 8592, uarr: 8593, rarr: 8594, darr: 8595, harr: 8596, crarr: 8629, lArr: 8656,
+    uArr: 8657, rArr: 8658, dArr: 8659, hArr: 8660, minus: 8722, ne: 8800, le: 8804, ge: 8805,
+    infin: 8734, loz: 9674, spades: 9824, clubs: 9827, hearts: 9829, diams: 9830,
+  },
+);
+
+// Decodes HTML character references in one pass ("&amp;rarr;" stays "&rarr;")
 function decodeEntities(s) {
-  return s
-    .replace(/&quot;/g, "\"")
-    .replace(/&#0?39;|&apos;/g, "'")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
-    .replace(/&amp;/g, "&");
+  return s.replace(/&(#[xX][0-9a-fA-F]+|#\d+|[A-Za-z][A-Za-z0-9]*);/g, (match, e) => {
+    let code;
+    if (e[0] === "#") code = e[1] === "x" || e[1] === "X" ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
+    else code = NAMED_ENTITIES[e];
+    return Number.isInteger(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : match;
+  });
 }
 
 function escapeRegExp(s) {
@@ -78,6 +101,17 @@ async function loadEditor(host, hashedSerialNumber, templateId, editCode) {
   while ((m = areaRe.exec(html))) values[m[1]] = decodeEntities(m[2]);
 
   return { clientId, values };
+}
+
+// Card field (key CLIENTE or CUSTOMER) with the customer name the operator fills in
+function customerName(values) {
+  const key = Object.keys(values).find((k) => /^structure_\w*Fields_(CLIENTE|CUSTOMER)_value$/i.test(k));
+  const name = key ? values[key].trim() : "";
+  return name || null;
+}
+
+function cardDocId(templateId, hashedSerialNumber) {
+  return crypto.createHash("sha256").update(`${templateId}:${hashedSerialNumber}`).digest("hex");
 }
 
 function toNumber(v) {
@@ -140,6 +174,8 @@ exports.recordPointsMovement = onRequest({ region: REGION, cors: false }, async 
   }
 
   const serverValue = editor.values[fieldPath];
+  // Read from the card itself, so the history always shows what the card says
+  const customer = customerName(editor.values);
   const db = admin.firestore();
   await db.collection("pointsMovements").add({
     clientId: editor.clientId,
@@ -147,6 +183,7 @@ exports.recordPointsMovement = onRequest({ region: REGION, cors: false }, async 
     hashedSerialNumber,
     fieldPath,
     fieldLabel: str(b.fieldLabel, 100),
+    customerName: customer,
     before,
     delta,
     after,
@@ -158,6 +195,13 @@ exports.recordPointsMovement = onRequest({ region: REGION, cors: false }, async 
     appVersion: str(b.appVersion, 20),
     createdAt: admin.firestore.FieldValue.serverTimestamp(),
   });
+  // Latest customer name of each card, used by the export for all its movements
+  await db.collection("pointsCards").doc(cardDocId(templateId, hashedSerialNumber)).set({
+    templateId,
+    hashedSerialNumber,
+    customerName: customer,
+    lastMovementAt: admin.firestore.FieldValue.serverTimestamp(),
+  }, { merge: true });
   // Remember the verified code (hashed) so the export can check it without a pass
   await db.collection("pointsTemplates").doc(templateId).set({
     clientId: editor.clientId,
@@ -216,15 +260,19 @@ exports.exportPointsMovements = onRequest({ region: REGION, cors: false }, async
   if (hashedSerialNumber) query = query.where("hashedSerialNumber", "==", hashedSerialNumber);
   const snapshot = await query.limit(MAX_EXPORT_ROWS).get();
 
+  const cards = await db.collection("pointsCards").where("templateId", "==", templateId).get();
+  const latestName = new Map(cards.docs.map((d) => [d.get("hashedSerialNumber"), d.get("customerName")]));
+
   const rows = snapshot.docs
     .map((d) => d.data())
     .sort((a, b) => (b.createdAt?.toMillis() ?? 0) - (a.createdAt?.toMillis() ?? 0));
 
-  const header = ["Fecha", "Tarjeta", "Campo", "Antes", "Cantidad", "Después", "Origen", "Coincide con la tarjeta", "Dispositivo", "Versión app"];
+  const header = ["Fecha", "Cliente", "Tarjeta", "Campo", "Antes", "Cantidad", "Después", "Origen", "Coincide con la tarjeta", "Dispositivo", "Versión app"];
   const lines = [header.join(";")];
   for (const r of rows) {
     lines.push([
       r.createdAt ? dateFormat.format(r.createdAt.toDate()).replace(", ", " ") : "",
+      latestName.get(r.hashedSerialNumber) || r.customerName || "",
       r.hashedSerialNumber,
       r.fieldLabel || r.fieldPath,
       decimal(r.before),
