@@ -34,7 +34,9 @@ object PassSourceEditor {
         /** Text fields the operator can see, with their labels. */
         val fields: List<Field>
     ) {
-        val numericFields: List<Field> get() = fields.filter { it.number != null }
+        /** Fields holding a number (points), excluding the movement history field. */
+        val numericFields: List<Field>
+            get() = fields.filter { it.number != null && it.name != historyField(this)?.name }
     }
 
     class EditorException(message: String) : Exception(message)
@@ -60,19 +62,42 @@ object PassSourceEditor {
     }
 
     /**
-     * Saves [newValue] in [field], keeping every other value of the form as it was,
-     * then reloads the editor and returns what the server stored.
+     * Saves the [changes] (form field name -> new value), keeping every other value of the
+     * form as it was, then reloads the editor and returns what the server stored.
      */
-    fun save(client: OkHttpClient, form: EditorForm, field: Field, newValue: String, editorUrl: String): EditorForm {
+    fun save(client: OkHttpClient, form: EditorForm, changes: Map<String, String>, editorUrl: String): EditorForm {
         val body = MultipartBody.Builder().setType(MultipartBody.FORM).apply {
-            for ((name, value) in form.params) {
-                addFormDataPart(name, if (name == field.name) newValue else value)
-            }
+            for ((name, value) in form.params) addFormDataPart(name, changes[name] ?: value)
         }.build()
         val response = client.newCall(Request.Builder().url(form.actionUrl).post(body).build()).execute()
         val html = response.body?.string().orEmpty()
         if (!response.isSuccessful) throw EditorException(errorMessage(html) ?: "HTTP ${response.code}")
         return load(client, editorUrl)
+    }
+
+    // ── Movement history kept on the card ──────────────────────────────────
+
+    /** Field keys (structure_<x>Fields_<KEY>_value) the app writes the last movements to. */
+    private val HISTORY_KEYS = setOf("MOVIMIENTOS", "HISTORIAL", "MOVEMENTS", "HISTORY")
+    const val HISTORY_MAX_LINES = 10
+
+    fun fieldKey(field: Field): String =
+        Regex("""Fields_(.+)_value$""").find(field.path)?.groupValues?.get(1) ?: field.path
+
+    fun historyField(form: EditorForm): Field? =
+        form.fields.firstOrNull { fieldKey(it).uppercase() in HISTORY_KEYS }
+
+    /** Puts [line] first and keeps at most [HISTORY_MAX_LINES] lines. */
+    fun prependHistory(current: String, line: String): String =
+        (listOf(line) + current.split("\n").map { it.trimEnd() }.filter { it.isNotBlank() })
+            .take(HISTORY_MAX_LINES)
+            .joinToString("\n")
+
+    /** "25/12/26 18:40  +2.5 → 6.5" (with the field label first when [label] is given). */
+    fun historyLine(time: String, label: String?, delta: BigDecimal, after: BigDecimal): String {
+        val sign = if (delta.signum() > 0) "+" else ""
+        val prefix = if (label.isNullOrBlank()) "" else "$label "
+        return "$time  $prefix$sign${formatNumber(delta)} → ${formatNumber(after)}"
     }
 
     // ── Parsing ────────────────────────────────────────────────────────────
@@ -129,7 +154,9 @@ object PassSourceEditor {
 
                     token.value.startsWith("<textarea", ignoreCase = true) -> {
                         val name = attributes(g[3])["name"] ?: continue
-                        params += name to decodeEntities(g[4])
+                        val value = decodeEntities(g[4])
+                        params += name to value
+                        fields += Field(pendingLabel ?: name, name, value)
                         pendingLabel = null
                     }
 
@@ -178,20 +205,39 @@ object PassSourceEditor {
 
     private fun stripTags(s: String) = s.replace(Regex("<[^>]*>"), "")
 
+    // Named entities PassSource's editor uses (PHP htmlentities: the HTML 4 set, minus Greek)
+    private val LATIN1_NAMES = ("nbsp iexcl cent pound curren yen brvbar sect uml copy ordf laquo not shy reg macr " +
+        "deg plusmn sup2 sup3 acute micro para middot cedil sup1 ordm raquo frac14 frac12 frac34 iquest " +
+        "Agrave Aacute Acirc Atilde Auml Aring AElig Ccedil Egrave Eacute Ecirc Euml Igrave Iacute Icirc Iuml " +
+        "ETH Ntilde Ograve Oacute Ocirc Otilde Ouml times Oslash Ugrave Uacute Ucirc Uuml Yacute THORN szlig " +
+        "agrave aacute acirc atilde auml aring aelig ccedil egrave eacute ecirc euml igrave iacute icirc iuml " +
+        "eth ntilde ograve oacute ocirc otilde ouml divide oslash ugrave uacute ucirc uuml yacute thorn yuml").split(" ")
+
+    private val NAMED_ENTITIES: Map<String, Int> =
+        LATIN1_NAMES.withIndex().associate { (i, name) -> name to 160 + i } + mapOf(
+            "amp" to 38, "lt" to 60, "gt" to 62, "quot" to 34, "apos" to 39,
+            "OElig" to 338, "oelig" to 339, "Scaron" to 352, "scaron" to 353, "Yuml" to 376, "fnof" to 402,
+            "circ" to 710, "tilde" to 732, "ensp" to 8194, "emsp" to 8195, "thinsp" to 8201,
+            "zwnj" to 8204, "zwj" to 8205, "lrm" to 8206, "rlm" to 8207, "ndash" to 8211, "mdash" to 8212,
+            "lsquo" to 8216, "rsquo" to 8217, "sbquo" to 8218, "ldquo" to 8220, "rdquo" to 8221, "bdquo" to 8222,
+            "dagger" to 8224, "Dagger" to 8225, "bull" to 8226, "hellip" to 8230, "permil" to 8240,
+            "prime" to 8242, "Prime" to 8243, "lsaquo" to 8249, "rsaquo" to 8250, "oline" to 8254,
+            "frasl" to 8260, "euro" to 8364, "trade" to 8482, "larr" to 8592, "uarr" to 8593, "rarr" to 8594,
+            "darr" to 8595, "harr" to 8596, "crarr" to 8629, "lArr" to 8656, "uArr" to 8657, "rArr" to 8658,
+            "dArr" to 8659, "hArr" to 8660, "minus" to 8722, "ne" to 8800, "le" to 8804, "ge" to 8805,
+            "infin" to 8734, "loz" to 9674, "spades" to 9824, "clubs" to 9827, "hearts" to 9829, "diams" to 9830
+        )
+
+    /** Decodes HTML character references in one pass ("&amp;rarr;" stays "&rarr;"). */
     internal fun decodeEntities(s: String): String =
-        s.replace(Regex("&(#x[0-9a-fA-F]+|#\\d+|amp|lt|gt|quot|apos|nbsp);")) { m ->
-            when (val e = m.groupValues[1]) {
-                "amp" -> "&"
-                "lt" -> "<"
-                "gt" -> ">"
-                "quot" -> "\""
-                "apos" -> "'"
-                "nbsp" -> " "
-                else -> {
-                    val code = if (e.startsWith("#x")) e.substring(2).toIntOrNull(16) else e.substring(1).toIntOrNull()
-                    code?.let { String(Character.toChars(it)) } ?: m.value
-                }
+        s.replace(Regex("&(#[xX][0-9a-fA-F]+|#\\d+|[A-Za-z][A-Za-z0-9]*);")) { m ->
+            val e = m.groupValues[1]
+            val code = when {
+                e.startsWith("#x") || e.startsWith("#X") -> e.substring(2).toIntOrNull(16)
+                e.startsWith("#") -> e.substring(1).toIntOrNull()
+                else -> NAMED_ENTITIES[e]
             }
+            if (code != null && Character.isValidCodePoint(code)) String(Character.toChars(code)) else m.value
         }
 
     // ── Numbers ────────────────────────────────────────────────────────────

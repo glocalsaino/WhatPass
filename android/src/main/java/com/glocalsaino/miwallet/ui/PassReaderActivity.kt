@@ -32,6 +32,7 @@ import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.HybridBinarizer
 import com.glocalsaino.miwallet.R
 import com.glocalsaino.miwallet.passkit.PassSourceEditor
+import com.glocalsaino.miwallet.passkit.PointsMovementWorker
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -318,6 +319,7 @@ class PassReaderActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 val code = sessionEditCode
                 if (!code.isNullOrEmpty() && !hashedSerial.isNullOrEmpty()) {
                     val editorUrl = PassSourceEditor.editorUrl(rawUrl, hashedSerial, templateId, code)
+                    val session = EditorSession(editorUrl, baseUri.host.orEmpty(), hashedSerial, templateId, code)
                     val form = try {
                         PassSourceEditor.load(httpClient, editorUrl)
                     } catch (e: PassSourceEditor.EditorException) {
@@ -325,7 +327,7 @@ class PassReaderActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         null
                     }
                     if (form != null && form.numericFields.isNotEmpty()) {
-                        withContext(Dispatchers.Main) { showPointsDialog(form, editorUrl, actionUrl) }
+                        withContext(Dispatchers.Main) { showPointsDialog(form, session, actionUrl) }
                         return@launch
                     }
                 }
@@ -351,7 +353,7 @@ class PassReaderActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     /** Step 3 of the template scan: submit the edit code; the server runs the template's scan actions. */
-    private suspend fun submitScan(actionUrl: String) {
+    private suspend fun submitScan(actionUrl: String): Boolean {
         Log.d(TAG, "Step 2: $actionUrl")
         val r2 = httpClient.newCall(Request.Builder().url(actionUrl).build()).execute()
         val html2 = r2.body?.string() ?: ""
@@ -362,13 +364,26 @@ class PassReaderActivity : AppCompatActivity(), SurfaceHolder.Callback {
             if (success) getString(R.string.pass_reader_ok) else getString(R.string.pass_reader_error)
         }
         withContext(Dispatchers.Main) { showResult(msg, success) }
+        return success
     }
 
-    private fun runTemplateScan(actionUrl: String) {
+    /**
+     * Runs the template's fixed scan action from the points dialog, then records the
+     * change it made (template actions run on the server, so compare before and after).
+     */
+    private fun runTemplateScan(actionUrl: String, session: EditorSession, before: PassSourceEditor.EditorForm) {
         loadingOverlay.visibility = View.VISIBLE
         lifecycleScope.launch(Dispatchers.IO) {
             try {
-                submitScan(actionUrl)
+                if (!submitScan(actionUrl)) return@launch
+                var after = PassSourceEditor.load(httpClient, session.editorUrl)
+                for (old in before.numericFields) {
+                    val oldValue = old.number ?: continue
+                    val newField = after.fields.firstOrNull { it.name == old.name } ?: continue
+                    val newValue = newField.number ?: continue
+                    if (newValue.compareTo(oldValue) == 0) continue
+                    after = recordMovement(session, after, newField, oldValue, newValue - oldValue, "template", writeHistory = true)
+                }
             } catch (e: Exception) {
                 Log.e(TAG, "Scan request failed", e)
                 withContext(Dispatchers.Main) { showResult(getString(R.string.pass_reader_network_error), false) }
@@ -378,7 +393,16 @@ class PassReaderActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     // ── Custom amount (PassSource pass editor) ──────────────────────────────
 
-    private fun showPointsDialog(form: PassSourceEditor.EditorForm, editorUrl: String, scanActionUrl: String) {
+    /** Where and with which code the PassSource pass editor of the scanned card is opened. */
+    private class EditorSession(
+        val editorUrl: String,
+        val host: String,
+        val hashedSerialNumber: String,
+        val templateId: String?,
+        val editCode: String
+    )
+
+    private fun showPointsDialog(form: PassSourceEditor.EditorForm, session: EditorSession, scanActionUrl: String) {
         loadingOverlay.visibility = View.GONE
         val fields = form.numericFields
         val pad = (16 * resources.displayMetrics.density).toInt()
@@ -450,7 +474,7 @@ class PassReaderActivity : AppCompatActivity(), SurfaceHolder.Callback {
             .setTitle(selectedField().label)
             .setView(layout)
             .setPositiveButton(R.string.pass_reader_points_apply, null)
-            .setNeutralButton(R.string.pass_reader_points_template_scan) { _, _ -> runTemplateScan(scanActionUrl) }
+            .setNeutralButton(R.string.pass_reader_points_template_scan) { _, _ -> runTemplateScan(scanActionUrl, session, form) }
             .setNegativeButton(android.R.string.cancel) { _, _ -> resumeScanning() }
             .setOnCancelListener { resumeScanning() }
             .create()
@@ -483,7 +507,7 @@ class PassReaderActivity : AppCompatActivity(), SurfaceHolder.Callback {
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                 val d = delta() ?: return@setOnClickListener
                 dialog.dismiss()
-                applyAmount(editorUrl, selectedField(), d)
+                applyAmount(session, selectedField(), d, multipleFields = fields.size > 1)
             }
             amountInput.requestFocus()
             dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE)
@@ -491,21 +515,36 @@ class PassReaderActivity : AppCompatActivity(), SurfaceHolder.Callback {
         dialog.show()
     }
 
-    private fun applyAmount(editorUrl: String, field: PassSourceEditor.Field, delta: java.math.BigDecimal) {
+    private fun applyAmount(
+        session: EditorSession,
+        field: PassSourceEditor.Field,
+        delta: java.math.BigDecimal,
+        multipleFields: Boolean
+    ) {
         loadingOverlay.visibility = View.VISIBLE
         lifecycleScope.launch(Dispatchers.IO) {
             try {
                 // Reload right before writing so a change made meanwhile is not overwritten
-                val fresh = PassSourceEditor.load(httpClient, editorUrl)
+                val fresh = PassSourceEditor.load(httpClient, session.editorUrl)
                 val freshField = fresh.fields.firstOrNull { it.name == field.name }
                     ?: throw PassSourceEditor.EditorException(getString(R.string.pass_reader_error))
                 val current = freshField.number ?: java.math.BigDecimal.ZERO
-                val target = PassSourceEditor.formatNumber(current + delta)
+                val target = current + delta
 
-                val saved = PassSourceEditor.save(httpClient, fresh, freshField, target, editorUrl)
+                // Points and the movement line on the card go in the same save
+                val changes = mutableMapOf(freshField.name to PassSourceEditor.formatNumber(target))
+                PassSourceEditor.historyField(fresh)?.let { history ->
+                    val line = PassSourceEditor.historyLine(
+                        historyTime(), if (multipleFields) freshField.label else null, delta, target
+                    )
+                    changes[history.name] = PassSourceEditor.prependHistory(history.value, line)
+                }
+
+                val saved = PassSourceEditor.save(httpClient, fresh, changes, session.editorUrl)
                 val stored = saved.fields.firstOrNull { it.name == field.name }?.value
-                val ok = stored != null &&
-                        PassSourceEditor.parseNumber(stored)?.compareTo(current + delta) == 0
+                val ok = stored != null && PassSourceEditor.parseNumber(stored)?.compareTo(target) == 0
+
+                if (ok) recordMovement(session, saved, freshField, current, delta, "custom", writeHistory = false)
 
                 withContext(Dispatchers.Main) {
                     if (ok) {
@@ -533,6 +572,48 @@ class PassReaderActivity : AppCompatActivity(), SurfaceHolder.Callback {
             }
         }
     }
+
+    /**
+     * Sends the movement to the Firebase history and, when [writeHistory] is set, also
+     * adds its line to the card's movement field. Returns the editor form as it is now.
+     * Never throws: the points are already saved, the history must not undo that.
+     */
+    private fun recordMovement(
+        session: EditorSession,
+        form: PassSourceEditor.EditorForm,
+        field: PassSourceEditor.Field,
+        before: java.math.BigDecimal,
+        delta: java.math.BigDecimal,
+        source: String,
+        writeHistory: Boolean
+    ): PassSourceEditor.EditorForm {
+        val after = before + delta
+        if (!session.templateId.isNullOrEmpty()) {
+            PointsMovementWorker.enqueue(
+                applicationContext, session.host, session.hashedSerialNumber, session.templateId,
+                session.editCode, field,
+                PassSourceEditor.formatNumber(before), PassSourceEditor.formatNumber(delta),
+                PassSourceEditor.formatNumber(after), source
+            )
+        }
+        if (!writeHistory) return form
+        val history = PassSourceEditor.historyField(form) ?: return form
+        return try {
+            val label = if (form.numericFields.size > 1) field.label else null
+            val line = PassSourceEditor.historyLine(historyTime(), label, delta, after)
+            PassSourceEditor.save(
+                httpClient, form,
+                mapOf(history.name to PassSourceEditor.prependHistory(history.value, line)),
+                session.editorUrl
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not write the movement on the card", e)
+            form
+        }
+    }
+
+    private fun historyTime(): String =
+        java.text.SimpleDateFormat("dd/MM/yy HH:mm", java.util.Locale.getDefault()).format(java.util.Date())
 
     private fun resumeScanning() {
         loadingOverlay.visibility = View.GONE

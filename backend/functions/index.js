@@ -85,3 +85,6 @@ exports.pushPassUpdate = onRequest(
     }
   }
 );
+
+// Points movement history (WhatPass "Validate pass" scanner)
+Object.assign(exports, require("./points"));

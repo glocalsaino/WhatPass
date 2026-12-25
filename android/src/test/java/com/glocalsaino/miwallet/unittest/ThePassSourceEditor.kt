@@ -66,4 +66,42 @@ class ThePassSourceEditor {
             "https://www.passsource.com/pass/editor.php?hashedSerialNumber=abc%2C&templateId=1&psEditCode=x"
         )
     }
+
+    @Test
+    fun historyFieldIsNotOfferedAsPoints() {
+        val withHistory = html.replace(
+            "<div class=\"clear\">",
+            "<label>MOVIMIENTOS</label><textarea name=\"psForm_0_structure_backFields_MOVIMIENTOS_value\">7</textarea><div class=\"clear\">"
+        )
+        val form = PassSourceEditor.parse(withHistory, page)!!
+        assertThat(PassSourceEditor.historyField(form)?.path).isEqualTo("structure_backFields_MOVIMIENTOS_value")
+        assertThat(form.numericFields.map { it.label }).containsExactly("PUNTOS")
+        assertThat(form.params).contains("psForm_0_structure_backFields_MOVIMIENTOS_value" to "7")
+    }
+
+    @Test
+    fun prependsHistoryAndKeepsTheLastLines() {
+        val line = PassSourceEditor.historyLine("25/12/26 18:40", null, BigDecimal("2.5"), BigDecimal("6.5"))
+        assertThat(line).isEqualTo("25/12/26 18:40  +2.5 → 6.5")
+        assertThat(PassSourceEditor.historyLine("t", "PUNTOS", BigDecimal("-1"), BigDecimal("3")))
+            .isEqualTo("t  PUNTOS -1 → 3")
+        assertThat(PassSourceEditor.prependHistory("", line)).isEqualTo(line)
+        assertThat(PassSourceEditor.prependHistory(" ", line)).isEqualTo(line)
+
+        val old = (1..15).joinToString("\r\n") { "old $it" }
+        val result = PassSourceEditor.prependHistory(old, line).split("\n")
+        assertThat(result).hasSize(PassSourceEditor.HISTORY_MAX_LINES)
+        assertThat(result.first()).isEqualTo(line)
+        assertThat(result.last()).isEqualTo("old 9")
+    }
+
+    @Test
+    fun decodesPassSourceEntities() {
+        val area = html.replace(
+            "<div class=\"clear\">",
+            "<label>MOVIMIENTOS</label> <textarea name=\"psForm_0_structure_backFields_MOVIMIENTOS_value\">t  +0.5 &rarr; 6.1\nCaf&eacute; &euro; &amp;rarr; &unknown;</textarea><div class=\"clear\">"
+        )
+        val history = PassSourceEditor.historyField(PassSourceEditor.parse(area, page)!!)!!
+        assertThat(history.value).isEqualTo("t  +0.5 → 6.1\nCafé € &rarr; &unknown;")
+    }
 }
