@@ -115,4 +115,35 @@ class ThePassSourceEditor {
         assertThat(PassSourceEditor.customerField(form)?.value).isEqualTo("125")
         assertThat(form.numericFields.map { it.label }).containsExactly("PUNTOS")
     }
+
+    private fun failureOf(url: String, client: okhttp3.OkHttpClient): Throwable =
+        runCatching { client.newCall(okhttp3.Request.Builder().url(url).build()).execute() }
+            .exceptionOrNull()!!
+
+    @Test
+    fun aServerThatNeverAnswersIsUnreachable() {
+        // Non-routable address: the connection attempt just hangs, like a blocked IP
+        val client = okhttp3.OkHttpClient.Builder()
+            .connectTimeout(1, java.util.concurrent.TimeUnit.SECONDS).build()
+        assertThat(PassSourceEditor.isServerUnreachable(failureOf("http://10.255.255.1/", client))).isTrue
+    }
+
+    @Test
+    fun aSlowServerIsNotUnreachable() {
+        java.net.ServerSocket(0).use { server ->
+            // Accepts the connection but never answers
+            val client = okhttp3.OkHttpClient.Builder()
+                .readTimeout(1, java.util.concurrent.TimeUnit.SECONDS).build()
+            val e = failureOf("http://127.0.0.1:${server.localPort}/", client)
+            assertThat(e).isInstanceOf(java.net.SocketTimeoutException::class.java)
+            assertThat(PassSourceEditor.isServerUnreachable(e)).isFalse
+        }
+    }
+
+    @Test
+    fun aRefusedConnectionIsUnreachable() {
+        val port = java.net.ServerSocket(0).use { it.localPort } // closed: nothing listens there
+        val e = failureOf("http://127.0.0.1:$port/", okhttp3.OkHttpClient())
+        assertThat(PassSourceEditor.isServerUnreachable(e)).isTrue
+    }
 }

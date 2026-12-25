@@ -270,6 +270,9 @@ WhatPass nació al detectar una necesidad real dentro del ecosistema Android.
   <string name="pass_reader_points_insufficient">Saldo insuficiente: el saldo actual es %1$s</string>
   <string name="pass_reader_points_no_balance">Sin saldo: solo se pueden sumar puntos</string>
   <string name="pass_reader_points_customer_hint">Nombre del cliente</string>
+  <string name="pass_reader_server_unreachable">No se puede conectar con el servidor de la tarjeta. Puede estar bloqueado temporalmente: inténtalo más tarde o con otra conexión. No se ha aplicado ningún cambio.</string>
+  <string name="pass_reader_points_unconfirmed">Se ha cortado la conexión y no se ha podido confirmar si el cambio se aplicó. Comprueba el saldo antes de repetir la operación.</string>
+  <string name="pass_reader_points_not_applied">Se ha cortado la conexión y el cambio no se ha aplicado. Puedes volver a intentarlo.</string>
   <string name="pass_reader_points_result">%1$s: %2$s → %3$s (%4$s)</string>
   <string name="pass_reader_points_not_saved">El servidor no ha guardado el nuevo valor</string>
   <string name="back">Atrás</string>

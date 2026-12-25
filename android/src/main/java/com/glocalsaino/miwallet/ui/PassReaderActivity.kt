@@ -237,6 +237,10 @@ class PassReaderActivity : AppCompatActivity(), SurfaceHolder.Callback {
         loadingOverlay.visibility = View.VISIBLE
         lifecycleScope.launch(Dispatchers.IO) {
             try {
+                // Fast path: a PassSource scan URL of a card of the last template used opens the
+                // pass editor directly, saving the request that only tells us the templateId.
+                if (tryEditorWithLastTemplate(rawUrl)) return@launch
+
                 // Step 1: fetch the QR URL (may return a form asking for psEditCode)
                 Log.d(TAG, "Step 1: $rawUrl")
                 val r1 = httpClient.newCall(Request.Builder().url(rawUrl).build()).execute()
@@ -327,6 +331,7 @@ class PassReaderActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         null
                     }
                     if (form != null && form.numericFields.isNotEmpty()) {
+                        if (!templateId.isNullOrEmpty()) rememberTemplate(session.host, templateId)
                         withContext(Dispatchers.Main) { showPointsDialog(form, session) }
                         return@launch
                     }
@@ -334,22 +339,58 @@ class PassReaderActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
                 submitScan(actionUrl)
 
-            } catch (e: SocketTimeoutException) {
-                // Connection was established but the server was too slow to respond.
-                // This is characteristic of a pass-download URL generating/streaming a
-                // .pkpass file rather than a quick validation endpoint — direct the user
-                // to the correct scanner instead of showing a generic network error.
-                Log.w(TAG, "Scan URL timed out (likely a pass download URL): $rawUrl", e)
-                withContext(Dispatchers.Main) {
-                    showResult(getString(R.string.pass_reader_is_download_url), false)
-                }
             } catch (e: Exception) {
-                Log.e(TAG, "Scan request failed", e)
-                withContext(Dispatchers.Main) {
-                    showResult(getString(R.string.pass_reader_network_error), false)
+                val message = when {
+                    // No connection at all (server down or its IP blocked by the operator)
+                    isServerUnreachable(e) -> R.string.pass_reader_server_unreachable
+                    // Connected, but the server was too slow to answer. This is characteristic
+                    // of a pass-download URL generating/streaming a .pkpass file rather than a
+                    // quick validation endpoint — direct the user to the correct scanner.
+                    e is SocketTimeoutException -> R.string.pass_reader_is_download_url
+                    else -> R.string.pass_reader_network_error
                 }
+                Log.w(TAG, "Scan request failed: $rawUrl", e)
+                withContext(Dispatchers.Main) { showResult(getString(message), false) }
             }
         }
+    }
+
+    private fun isServerUnreachable(e: Throwable) = PassSourceEditor.isServerUnreachable(e)
+
+    // ── Last PassSource template (fast path) ──────────────────────────────────
+
+    private fun templatePrefs() = getSharedPreferences("pass_reader", MODE_PRIVATE)
+
+    private fun rememberTemplate(host: String, templateId: String) {
+        templatePrefs().edit().putString("last_template_$host", templateId).apply()
+    }
+
+    /**
+     * Opens the points dialog straight from the pass editor with the last template used on this
+     * host. Returns false (nothing shown) when it does not apply, so the normal scan runs.
+     * Network errors are thrown: the normal scan would fail the same way.
+     */
+    private suspend fun tryEditorWithLastTemplate(rawUrl: String): Boolean {
+        val code = sessionEditCode
+        if (code.isNullOrEmpty()) return false
+        val uri = Uri.parse(rawUrl)
+        val host = uri.host ?: return false
+        if (uri.path?.endsWith("/pass/scan.php") != true) return false
+        val hashedSerial = uri.getQueryParameter("hashedSerialNumber")
+        if (hashedSerial.isNullOrEmpty()) return false
+        val templateId = templatePrefs().getString("last_template_$host", null) ?: return false
+
+        val editorUrl = PassSourceEditor.editorUrl(rawUrl, hashedSerial, templateId, code)
+        val form = try {
+            PassSourceEditor.load(httpClient, editorUrl)
+        } catch (e: PassSourceEditor.EditorException) {
+            Log.d(TAG, "Last template $templateId does not open this card: ${e.message}")
+            return false
+        }
+        if (form.numericFields.isEmpty()) return false
+        val session = EditorSession(editorUrl, host, hashedSerial, templateId, code)
+        withContext(Dispatchers.Main) { showPointsDialog(form, session) }
+        return true
     }
 
     /** Step 3 of the template scan: submit the edit code; the server runs the template's scan actions. */
@@ -533,70 +574,125 @@ class PassReaderActivity : AppCompatActivity(), SurfaceHolder.Callback {
     ) {
         loadingOverlay.visibility = View.VISIBLE
         lifecycleScope.launch(Dispatchers.IO) {
-            try {
-                // Reload right before writing so a change made meanwhile is not overwritten
-                val fresh = PassSourceEditor.load(httpClient, session.editorUrl)
-                val freshField = fresh.fields.firstOrNull { it.name == field.name }
-                    ?: throw PassSourceEditor.EditorException(getString(R.string.pass_reader_error))
-                val current = freshField.number ?: java.math.BigDecimal.ZERO
-                val target = current + delta
-                // Checked again on the fresh value: another operator may have changed it meanwhile
-                if (target.signum() < 0) {
-                    withContext(Dispatchers.Main) {
-                        showResult(
-                            getString(R.string.pass_reader_points_insufficient, PassSourceEditor.formatNumber(current)),
-                            false
-                        )
-                    }
-                    return@launch
-                }
-
-                // Points and the movement line on the card go in the same save
-                val changes = mutableMapOf(freshField.name to PassSourceEditor.formatNumber(target))
-                PassSourceEditor.historyField(fresh)?.let { history ->
-                    val line = PassSourceEditor.historyLine(
-                        historyTime(), if (multipleFields) freshField.label else null, delta, target
-                    )
-                    changes[history.name] = PassSourceEditor.prependHistory(history.value, line)
-                }
-                // The field cannot be left empty on PassSource: a blank name keeps what is there
-                PassSourceEditor.customerField(fresh)?.let { customer ->
-                    if (!customerName.isNullOrBlank() && customerName != customer.value.trim())
-                        changes[customer.name] = customerName
-                }
-
-                val saved = PassSourceEditor.save(httpClient, fresh, changes, session.editorUrl)
-                val stored = saved.fields.firstOrNull { it.name == field.name }?.value
-                val ok = stored != null && PassSourceEditor.parseNumber(stored)?.compareTo(target) == 0
-
-                if (ok) recordMovement(session, freshField, current, delta)
-
-                withContext(Dispatchers.Main) {
-                    if (ok) {
-                        val sign = if (delta.signum() > 0) "+" else ""
-                        showResult(
-                            getString(
-                                R.string.pass_reader_points_result,
-                                field.label,
-                                PassSourceEditor.formatNumber(current),
-                                stored!!.trim(),
-                                sign + PassSourceEditor.formatNumber(delta)
-                            ),
-                            true
-                        )
-                    } else {
-                        showResult(getString(R.string.pass_reader_points_not_saved), false)
-                    }
-                }
+            // Reload right before writing so a change made meanwhile is not overwritten.
+            // If this fails nothing has been sent yet: nothing changed on the card.
+            val fresh = try {
+                PassSourceEditor.load(httpClient, session.editorUrl)
             } catch (e: PassSourceEditor.EditorException) {
                 Log.w(TAG, "Pass editor error", e)
-                withContext(Dispatchers.Main) { showResult(e.message ?: getString(R.string.pass_reader_error), false) }
+                showResultOnMain(e.message ?: getString(R.string.pass_reader_error), false)
+                return@launch
             } catch (e: Exception) {
-                Log.e(TAG, "Pass editor request failed", e)
-                withContext(Dispatchers.Main) { showResult(getString(R.string.pass_reader_network_error), false) }
+                Log.w(TAG, "Pass editor not reachable", e)
+                showResultOnMain(networkMessage(e), false)
+                return@launch
             }
+
+            val freshField = fresh.fields.firstOrNull { it.name == field.name }
+            if (freshField == null) {
+                showResultOnMain(getString(R.string.pass_reader_error), false)
+                return@launch
+            }
+            val current = freshField.number ?: java.math.BigDecimal.ZERO
+            val target = current + delta
+            // Checked again on the fresh value: another operator may have changed it meanwhile
+            if (target.signum() < 0) {
+                showResultOnMain(
+                    getString(R.string.pass_reader_points_insufficient, PassSourceEditor.formatNumber(current)),
+                    false
+                )
+                return@launch
+            }
+
+            // Points, the movement line and the customer name go in the same save
+            val changes = mutableMapOf(freshField.name to PassSourceEditor.formatNumber(target))
+            PassSourceEditor.historyField(fresh)?.let { history ->
+                val line = PassSourceEditor.historyLine(
+                    historyTime(), if (multipleFields) freshField.label else null, delta, target
+                )
+                changes[history.name] = PassSourceEditor.prependHistory(history.value, line)
+            }
+            // The field cannot be left empty on PassSource: a blank name keeps what is there
+            PassSourceEditor.customerField(fresh)?.let { customer ->
+                if (!customerName.isNullOrBlank() && customerName != customer.value.trim())
+                    changes[customer.name] = customerName
+            }
+
+            val stored: java.math.BigDecimal? = try {
+                val saved = PassSourceEditor.save(httpClient, fresh, changes, session.editorUrl)
+                saved.fields.firstOrNull { it.name == field.name }?.number
+            } catch (e: PassSourceEditor.EditorException) {
+                Log.w(TAG, "Pass editor refused the save", e)
+                showResultOnMain(e.message ?: getString(R.string.pass_reader_points_not_saved), false)
+                return@launch
+            } catch (e: Exception) {
+                // The request may or may not have reached PassSource: find out before saying anything
+                Log.w(TAG, "Save interrupted, checking whether it was applied", e)
+                when (val applied = checkApplied(session, field.name, current, target)) {
+                    null -> {
+                        showResultOnMain(getString(R.string.pass_reader_points_unconfirmed), false)
+                        return@launch
+                    }
+                    false -> {
+                        showResultOnMain(getString(R.string.pass_reader_points_not_applied), false)
+                        return@launch
+                    }
+                    true -> target
+                }
+            }
+
+            if (stored == null || stored.compareTo(target) != 0) {
+                showResultOnMain(getString(R.string.pass_reader_points_not_saved), false)
+                return@launch
+            }
+
+            recordMovement(session, freshField, current, delta)
+            val sign = if (delta.signum() > 0) "+" else ""
+            showResultOnMain(
+                getString(
+                    R.string.pass_reader_points_result,
+                    field.label,
+                    PassSourceEditor.formatNumber(current),
+                    PassSourceEditor.formatNumber(target),
+                    sign + PassSourceEditor.formatNumber(delta)
+                ),
+                true
+            )
         }
     }
+
+    /**
+     * After an interrupted save, reads the card a few times: true if it holds [target]
+     * (the save went through), false if it still holds [before], null if it cannot be known.
+     */
+    private suspend fun checkApplied(
+        session: EditorSession,
+        fieldName: String,
+        before: java.math.BigDecimal,
+        target: java.math.BigDecimal
+    ): Boolean? {
+        repeat(3) { attempt ->
+            if (attempt > 0) kotlinx.coroutines.delay(2000)
+            try {
+                val value = PassSourceEditor.load(httpClient, session.editorUrl)
+                    .fields.firstOrNull { it.name == fieldName }?.number ?: return null
+                return when {
+                    value.compareTo(target) == 0 -> true
+                    value.compareTo(before) == 0 -> false
+                    else -> null // changed by someone else meanwhile
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Check after interrupted save failed (attempt ${attempt + 1})", e)
+            }
+        }
+        return null
+    }
+
+    private fun networkMessage(e: Throwable): String =
+        getString(if (isServerUnreachable(e)) R.string.pass_reader_server_unreachable else R.string.pass_reader_network_error)
+
+    private suspend fun showResultOnMain(message: String, success: Boolean) =
+        withContext(Dispatchers.Main) { showResult(message, success) }
 
     /** Sends the movement to the Firebase history (in the background, retried if offline). */
     private fun recordMovement(

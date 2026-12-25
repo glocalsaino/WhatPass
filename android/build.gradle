@@ -7,8 +7,8 @@ android {
     compileSdkVersion 36
 
     defaultConfig {
-        versionCode 31
-        versionName "1.1.16"
+        versionCode 32
+        versionName "1.1.17"
         minSdkVersion 23
         targetSdkVersion 36
         applicationId "com.glocalsaino.whatpass"

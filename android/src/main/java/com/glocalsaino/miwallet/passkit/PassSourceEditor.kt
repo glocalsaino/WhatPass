@@ -66,7 +66,8 @@ object PassSourceEditor {
 
     /**
      * Saves the [changes] (form field name -> new value), keeping every other value of the
-     * form as it was, then reloads the editor and returns what the server stored.
+     * form as it was, and returns what the server stored: PassSource answers the save with the
+     * editor page itself, so no reload is needed (it is only done if the answer has no form).
      */
     fun save(client: OkHttpClient, form: EditorForm, changes: Map<String, String>, editorUrl: String): EditorForm {
         val body = MultipartBody.Builder().setType(MultipartBody.FORM).apply {
@@ -75,7 +76,21 @@ object PassSourceEditor {
         val response = client.newCall(Request.Builder().url(form.actionUrl).post(body).build()).execute()
         val html = response.body?.string().orEmpty()
         if (!response.isSuccessful) throw EditorException(errorMessage(html) ?: "HTTP ${response.code}")
-        return load(client, editorUrl)
+        return parse(html, editorUrl) ?: load(client, editorUrl)
+    }
+
+    /**
+     * True when the server could not be reached at all: no connection, DNS or TLS failure, or
+     * a connect timeout (an IP blocked by the operator usually just never answers). A read
+     * timeout after connecting is not this: it is what slow pass-download URLs do.
+     */
+    fun isServerUnreachable(e: Throwable): Boolean = when (e) {
+        is java.net.ConnectException,
+        is java.net.UnknownHostException,
+        is java.net.NoRouteToHostException,
+        is javax.net.ssl.SSLException -> true
+        is java.net.SocketTimeoutException -> e.message?.contains("connect", ignoreCase = true) == true
+        else -> false
     }
 
     // ── Movement history kept on the card ──────────────────────────────────
