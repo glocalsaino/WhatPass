@@ -314,8 +314,8 @@ class PassReaderActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 val actionUrl = actionBuilder.build().toString()
 
                 // With an edit code, try the PassSource pass editor first: if the template shows
-                // a numeric field (e.g. points) in the editor, let the operator choose how much
-                // to add or subtract instead of running the template's fixed scan action.
+                // a numeric field (e.g. points) in the editor, the operator chooses how much to add
+                // or subtract, and the template's scan action is not run.
                 val code = sessionEditCode
                 if (!code.isNullOrEmpty() && !hashedSerial.isNullOrEmpty()) {
                     val editorUrl = PassSourceEditor.editorUrl(rawUrl, hashedSerial, templateId, code)
@@ -327,7 +327,7 @@ class PassReaderActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         null
                     }
                     if (form != null && form.numericFields.isNotEmpty()) {
-                        withContext(Dispatchers.Main) { showPointsDialog(form, session, actionUrl) }
+                        withContext(Dispatchers.Main) { showPointsDialog(form, session) }
                         return@launch
                     }
                 }
@@ -353,7 +353,7 @@ class PassReaderActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     /** Step 3 of the template scan: submit the edit code; the server runs the template's scan actions. */
-    private suspend fun submitScan(actionUrl: String): Boolean {
+    private suspend fun submitScan(actionUrl: String) {
         Log.d(TAG, "Step 2: $actionUrl")
         val r2 = httpClient.newCall(Request.Builder().url(actionUrl).build()).execute()
         val html2 = r2.body?.string() ?: ""
@@ -364,31 +364,6 @@ class PassReaderActivity : AppCompatActivity(), SurfaceHolder.Callback {
             if (success) getString(R.string.pass_reader_ok) else getString(R.string.pass_reader_error)
         }
         withContext(Dispatchers.Main) { showResult(msg, success) }
-        return success
-    }
-
-    /**
-     * Runs the template's fixed scan action from the points dialog, then records the
-     * change it made (template actions run on the server, so compare before and after).
-     */
-    private fun runTemplateScan(actionUrl: String, session: EditorSession, before: PassSourceEditor.EditorForm) {
-        loadingOverlay.visibility = View.VISIBLE
-        lifecycleScope.launch(Dispatchers.IO) {
-            try {
-                if (!submitScan(actionUrl)) return@launch
-                var after = PassSourceEditor.load(httpClient, session.editorUrl)
-                for (old in before.numericFields) {
-                    val oldValue = old.number ?: continue
-                    val newField = after.fields.firstOrNull { it.name == old.name } ?: continue
-                    val newValue = newField.number ?: continue
-                    if (newValue.compareTo(oldValue) == 0) continue
-                    after = recordMovement(session, after, newField, oldValue, newValue - oldValue, "template", writeHistory = true)
-                }
-            } catch (e: Exception) {
-                Log.e(TAG, "Scan request failed", e)
-                withContext(Dispatchers.Main) { showResult(getString(R.string.pass_reader_network_error), false) }
-            }
-        }
     }
 
     // ── Custom amount (PassSource pass editor) ──────────────────────────────
@@ -402,7 +377,7 @@ class PassReaderActivity : AppCompatActivity(), SurfaceHolder.Callback {
         val editCode: String
     )
 
-    private fun showPointsDialog(form: PassSourceEditor.EditorForm, session: EditorSession, scanActionUrl: String) {
+    private fun showPointsDialog(form: PassSourceEditor.EditorForm, session: EditorSession) {
         loadingOverlay.visibility = View.GONE
         val fields = form.numericFields
         val pad = (16 * resources.displayMetrics.density).toInt()
@@ -474,21 +449,35 @@ class PassReaderActivity : AppCompatActivity(), SurfaceHolder.Callback {
             .setTitle(selectedField().label)
             .setView(layout)
             .setPositiveButton(R.string.pass_reader_points_apply, null)
-            .setNeutralButton(R.string.pass_reader_points_template_scan) { _, _ -> runTemplateScan(scanActionUrl, session, form) }
             .setNegativeButton(android.R.string.cancel) { _, _ -> resumeScanning() }
             .setOnCancelListener { resumeScanning() }
             .create()
+
+        val normalColor = previewView.currentTextColor
+        val errorColor = Color.rgb(200, 30, 30)
 
         fun refresh() {
             val field = selectedField()
             val current = field.number ?: java.math.BigDecimal.ZERO
             dialog.setTitle(field.label)
             currentView.text = getString(R.string.pass_reader_points_current, field.value.trim())
+
+            // The balance can never go below zero: with no points, only adding is possible
+            val canSubtract = current.signum() > 0
+            subtractButton.isEnabled = canSubtract
+            if (!canSubtract && signGroup.checkedRadioButtonId == subtractButton.id) signGroup.check(addButton.id)
+
             val d = delta()
-            previewView.text = if (d != null)
-                getString(R.string.pass_reader_points_new, PassSourceEditor.formatNumber(current + d))
-            else ""
-            dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.isEnabled = d != null
+            val result = d?.let { current + it }
+            val insufficient = result != null && result.signum() < 0
+            previewView.setTextColor(if (insufficient || !canSubtract) errorColor else normalColor)
+            previewView.text = when {
+                insufficient -> getString(R.string.pass_reader_points_insufficient, PassSourceEditor.formatNumber(current))
+                result != null -> getString(R.string.pass_reader_points_new, PassSourceEditor.formatNumber(result))
+                !canSubtract -> getString(R.string.pass_reader_points_no_balance)
+                else -> ""
+            }
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.isEnabled = d != null && !insufficient
         }
 
         amountInput.addTextChangedListener(object : android.text.TextWatcher {
@@ -530,6 +519,16 @@ class PassReaderActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     ?: throw PassSourceEditor.EditorException(getString(R.string.pass_reader_error))
                 val current = freshField.number ?: java.math.BigDecimal.ZERO
                 val target = current + delta
+                // Checked again on the fresh value: another operator may have changed it meanwhile
+                if (target.signum() < 0) {
+                    withContext(Dispatchers.Main) {
+                        showResult(
+                            getString(R.string.pass_reader_points_insufficient, PassSourceEditor.formatNumber(current)),
+                            false
+                        )
+                    }
+                    return@launch
+                }
 
                 // Points and the movement line on the card go in the same save
                 val changes = mutableMapOf(freshField.name to PassSourceEditor.formatNumber(target))
@@ -544,7 +543,7 @@ class PassReaderActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 val stored = saved.fields.firstOrNull { it.name == field.name }?.value
                 val ok = stored != null && PassSourceEditor.parseNumber(stored)?.compareTo(target) == 0
 
-                if (ok) recordMovement(session, saved, freshField, current, delta, "custom", writeHistory = false)
+                if (ok) recordMovement(session, freshField, current, delta)
 
                 withContext(Dispatchers.Main) {
                     if (ok) {
@@ -573,43 +572,20 @@ class PassReaderActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
     }
 
-    /**
-     * Sends the movement to the Firebase history and, when [writeHistory] is set, also
-     * adds its line to the card's movement field. Returns the editor form as it is now.
-     * Never throws: the points are already saved, the history must not undo that.
-     */
+    /** Sends the movement to the Firebase history (in the background, retried if offline). */
     private fun recordMovement(
         session: EditorSession,
-        form: PassSourceEditor.EditorForm,
         field: PassSourceEditor.Field,
         before: java.math.BigDecimal,
-        delta: java.math.BigDecimal,
-        source: String,
-        writeHistory: Boolean
-    ): PassSourceEditor.EditorForm {
-        val after = before + delta
-        if (!session.templateId.isNullOrEmpty()) {
-            PointsMovementWorker.enqueue(
-                applicationContext, session.host, session.hashedSerialNumber, session.templateId,
-                session.editCode, field,
-                PassSourceEditor.formatNumber(before), PassSourceEditor.formatNumber(delta),
-                PassSourceEditor.formatNumber(after), source
-            )
-        }
-        if (!writeHistory) return form
-        val history = PassSourceEditor.historyField(form) ?: return form
-        return try {
-            val label = if (form.numericFields.size > 1) field.label else null
-            val line = PassSourceEditor.historyLine(historyTime(), label, delta, after)
-            PassSourceEditor.save(
-                httpClient, form,
-                mapOf(history.name to PassSourceEditor.prependHistory(history.value, line)),
-                session.editorUrl
-            )
-        } catch (e: Exception) {
-            Log.w(TAG, "Could not write the movement on the card", e)
-            form
-        }
+        delta: java.math.BigDecimal
+    ) {
+        if (session.templateId.isNullOrEmpty()) return
+        PointsMovementWorker.enqueue(
+            applicationContext, session.host, session.hashedSerialNumber, session.templateId,
+            session.editCode, field,
+            PassSourceEditor.formatNumber(before), PassSourceEditor.formatNumber(delta),
+            PassSourceEditor.formatNumber(before + delta)
+        )
     }
 
     private fun historyTime(): String =

@@ -116,6 +116,11 @@ exports.recordPointsMovement = onRequest({ region: REGION, cors: false }, async 
     res.status(400).json({ success: false, error: "bad_request" });
     return;
   }
+  // The balance can never be negative (the app does not allow it either)
+  if (after < 0) {
+    res.status(400).json({ success: false, error: "negative_balance" });
+    return;
+  }
 
   let editor;
   try {

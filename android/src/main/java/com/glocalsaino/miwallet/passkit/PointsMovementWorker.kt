@@ -77,8 +77,7 @@ class PointsMovementWorker(
             field: PassSourceEditor.Field,
             before: String,
             delta: String,
-            after: String,
-            source: String
+            after: String
         ) {
             val json = JSONObject()
                 .put("host", host)
@@ -90,7 +89,7 @@ class PointsMovementWorker(
                 .put("before", before)
                 .put("delta", delta)
                 .put("after", after)
-                .put("source", source)
+                .put("source", "custom")
                 .toString()
             val request = OneTimeWorkRequestBuilder<PointsMovementWorker>()
                 .setInputData(workDataOf(KEY_JSON to json))
